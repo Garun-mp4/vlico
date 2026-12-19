@@ -25,19 +25,21 @@ async original => {
             return random(array);
           };
         }, (index + .5) / 5);
-        await page.routeWebSocket('**/socket.io/**', socket => socket.close());
+        await page.routeWebSocket('**/api/messenger/widget/stream', socket => socket.close());
         await page.route('**/*', async route => {
           const url = new URL(route.request().url());
           if (route.request().method() !== 'GET') { sends++; return route.abort(); }
-          if (url.origin !== origin || url.pathname === '/socket.io/') return route.abort();
-          if (url.pathname === '/api/chat-offer/') return route.fulfill({json: {text: 'Подтверждённый подбор света при заказе потолков.', expires_at: null}});
-          if (url.pathname.startsWith('/widget/')) {
-            const asset = 'https://vlico39.ru' + url.pathname + url.search;
+          if (url.origin === 'https://eva.bz' && url.pathname.startsWith('/api/messenger/channels/config/')) {
+            if (url.searchParams.get('origin') !== origin) throw Error('Wrong widget origin');
+            return route.fulfill({json: {code: 200, data: {id: url.pathname.split('/').pop(), name: 'Артем', props: {}}}});
+          }
+          if (url.origin === 'https://eva.bz' && url.pathname.startsWith('/widget/')) {
+            const asset = url.href;
             if (!assets.has(asset)) assets.set(asset, original.request.get(asset, {headers: {cookie: ''}}));
             return route.fulfill({response: await assets.get(asset)});
           }
-          if (url.pathname.startsWith('/api/dashboard/channels/config/')) return route.fulfill({json: {code: 200, data: {id: url.pathname.split('/').pop(), name: 'Артем', props: {}}}});
-          if (url.pathname.startsWith('/api/dashboard/')) return route.fulfill({json: {code: 200, items: []}});
+          if (url.origin !== origin) return route.abort();
+          if (url.pathname === '/api/chat-offer/') return route.fulfill({json: {text: 'Подтверждённый подбор света при заказе потолков.', expires_at: null}});
           return route.continue();
         });
         await page.goto(origin + '/', {waitUntil: 'domcontentloaded'});

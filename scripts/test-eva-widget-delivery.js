@@ -3,7 +3,7 @@ async original => {
     if (actual !== expected) throw Error(`${label}: ${JSON.stringify(actual)} !== ${JSON.stringify(expected)}`);
   };
   const origin = new URL(original.url()).origin;
-  const vendor = 'https://vlico39.ru';
+  const vendor = 'https://eva.bz';
   const conversationId = '11111111-1111-4111-8111-111111111111';
   const sample = 'Тестовый адрес и контакт';
   const launches = [];
@@ -18,30 +18,26 @@ async original => {
       const entries = [];
       let analyticsLoads = 0;
       let requests = 0;
-      let historyReads = 0;
+      let stream;
       let failure = 'accepted';
       let channelId;
-      let accountId;
       let clockOffset = 0;
       const makeMessage = (text, senderType) => ({
         id: String(entries.length + 1), text, senderType, conversationId, channelId,
         createdAt: new Date(Date.now() + clockOffset).toISOString(), attachments: [],
       });
-      const emit = async (text, senderType) => {
+      const emit = (text, senderType) => {
         const message = makeMessage(text, senderType);
         entries.push(message);
-        await page.evaluate(({ key, id, item }) => {
-          localStorage.setItem(`${key}-conversation-id`, id);
-          const historyKey = `${key}-chat-widget-messages`;
-          const history = JSON.parse(localStorage.getItem(historyKey) || '[]');
-          history.push({ id: item.id, text: item.text, createdAt: item.createdAt, isUser: item.senderType === 'user' });
-          localStorage.setItem(historyKey, JSON.stringify(history));
-          const signal = document.createComment('Eva rendered an update');
-          document.querySelector('#chat-widget-container').shadowRoot.append(signal);
-          signal.remove();
-        }, { key: `${accountId}-${channelId}`, id: conversationId, item: message });
+        stream.send(JSON.stringify({type: 'changes', conversationId, changes: [{type: 'message', message}]}));
       };
-      await page.routeWebSocket('**/socket.io/**', socket => socket.close());
+      await page.routeWebSocket('**/api/messenger/widget/stream', socket => {
+        socket.onMessage(frame => {
+          if (JSON.parse(frame).type !== 'authenticate') return;
+          stream = socket;
+          socket.send(JSON.stringify({type: 'ready', reset: true, conversationId, items: entries}));
+        });
+      });
       await page.route('**/*', async route => {
         const request = route.request();
         const url = new URL(request.url());
@@ -52,16 +48,10 @@ async original => {
             window.ym = (...args) => window.testMetrika.push(args);
           ` });
         }
-        if (url.origin !== origin) return route.abort();
         const path = url.pathname;
-        if (path === '/socket.io/') return route.abort();
-        if (path === '/api/dashboard/messages') {
-          historyReads++;
-          return route.fulfill({ json: { code: 200, items: entries } });
-        }
-        if (path.startsWith('/api/dashboard/channels/hook/')) {
+        if (url.origin === vendor && path === '/api/messenger/send-message' && request.method() === 'POST') {
           requests++;
-          ({ message: { accountId } } = request.postDataJSON());
+          strictEqual(url.searchParams.get('widgetChannelId'), channelId, 'channel');
           await new Promise(resolve => setTimeout(resolve, failure === 'unsafe' ? 12000 : 400));
           if (failure === 'rejected') return route.fulfill({ status: mobile ? 200 : 422, json: { code: 422 } });
           if (failure === 'offline') return route.abort('internetdisconnected');
@@ -69,15 +59,12 @@ async original => {
           return route.fulfill({ status: 200, body: 'ok', contentType: 'text/plain' });
         }
         if (request.method() !== 'GET') return route.abort();
-        if (path.startsWith('/api/dashboard/channels/config/')) {
+        if (url.origin === vendor && path.startsWith('/api/messenger/channels/config/')) {
           channelId = path.split('/').pop();
           return route.fulfill({ json: { code: 200, data: { id: channelId, name: 'Артем', props: {} } } });
         }
-        if (path.startsWith('/widget/')) {
-          // Real vendor assets via SpaceWeb. Docker on this host cannot negotiate upstream TLS.
-          const response = await route.fetch({ url: vendor + path + url.search, timeout: 10000 });
-          return route.fulfill({ response });
-        }
+        if (url.origin === vendor && path.startsWith('/widget/')) return route.continue();
+        if (url.origin !== origin) return route.abort();
         if (request.isNavigationRequest() && path === '/') {
           const response = await route.fetch();
           const body = (await response.text()).replace(
@@ -124,8 +111,8 @@ async original => {
       clockOffset += 25000;
       await state('Сообщение принято. Ответ пока не пришёл.');
       strictEqual(await input.isEditable(), true, 'waiting for an answer does not block composing');
-      await emit(sample, 'user');
-      await emit('Ответ для проверки', 'assistant');
+      emit(sample, 'user');
+      emit('Ответ для проверки', 'assistant');
       await notice.waitFor({ state: 'hidden' });
 
       failure = 'rejected';
@@ -137,8 +124,8 @@ async original => {
       await send.click();
       await state('Сообщение принято. Ждём ответ…');
       strictEqual(requests, 3, 'manual retry after rejection');
-      await emit('После явного отказа', 'user');
-      await emit('Ответ на повтор', 'assistant');
+      emit('После явного отказа', 'user');
+      emit('Ответ на повтор', 'assistant');
       await notice.waitFor({ state: 'hidden' });
 
       failure = mobile ? 'offline' : 'unsafe';
@@ -154,14 +141,13 @@ async original => {
       await send.click();
       await state('Доставка пока не подтверждена. Если нужен ответ, оставьте заявку через форму.');
       strictEqual(requests, 4, 'no duplicate POST while delivery is unknown');
-      strictEqual(historyReads, 2, 'both checks use the known conversation history');
+      strictEqual(entries.length, 4, 'no extra message on delivery checks');
 
       await chat.getByRole('button', { name: 'Закрыть чат' }).click();
       await launcher.click();
       await state('Доставка пока не подтверждена. Если нужен ответ, оставьте заявку через форму.');
       strictEqual(await input.inputValue(), sample, 'draft survives closing and reopening the chat');
-      entries.push(makeMessage(sample, 'user'));
-      await check.click();
+      emit(sample, 'user');
       await state('Сообщение принято.');
       strictEqual(requests, 4, 'history confirms the original POST without resending');
 
@@ -182,7 +168,7 @@ async original => {
         await goals([opened, first, opened]);
         strictEqual(await page.evaluate(() => window.testMetrika.filter(call => call[1] === 'destruct').length), 1, 'revocation stops the counter');
       }
-      launches.push({ mobile, requests, historyReads, analyticsLoads });
+      launches.push({ mobile, requests, analyticsLoads });
     } finally {
       await Promise.all(context.pages().map(page => page.unrouteAll({behavior: 'wait'})));
       await context.close();

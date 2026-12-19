@@ -9,23 +9,23 @@ async page => {
   try {
     const diagnostic = await context.newPage();
     const marker = 'VLICO_TEST_M0_FAULT';
-    const isHook = url => new URL(url).pathname.startsWith('/api/dashboard/channels/hook/');
+    const isHook = url => new URL(url).pathname === '/api/messenger/send-message';
     let injectedRequests = 0;
 
     await diagnostic.route('**/*', async route => {
       const request = route.request();
       const url = new URL(request.url());
-      if (url.origin !== origin) return route.abort();
+      if (![origin, 'https://eva.bz'].includes(url.origin)) return route.abort();
       if (request.method() === 'POST' && isHook(url)) {
         injectedRequests++;
-        // Match the relay timeout for the widget's message POST without sending it to Eva.
+        // Simulate a delayed gateway error for the widget's message POST without sending it to Eva.
         await new Promise(resolve => setTimeout(resolve, 12000));
         return route.fulfill({ status: 502, body: '' });
       }
-      if (request.method() !== 'GET' || ['/socket.io/', '/api/dashboard/messages'].includes(url.pathname)) return route.abort();
+      if (request.method() !== 'GET') return route.abort();
       return route.continue();
     });
-    await diagnostic.routeWebSocket('**/socket.io/**', socket => socket.close());
+    await diagnostic.routeWebSocket('**/api/messenger/widget/stream', socket => socket.close());
 
     await diagnostic.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 15000 });
     const essential = diagnostic.locator('[data-privacy-essential]');

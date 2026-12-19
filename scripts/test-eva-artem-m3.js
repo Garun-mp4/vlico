@@ -28,7 +28,12 @@ async original => {
     });
     try {
       const page = await context.newPage();
-      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      await page.route('**/*', route => {
+        const url = new URL(route.request().url());
+        const widget = url.origin === 'https://eva.bz'
+          && (url.pathname.startsWith('/widget/') || url.pathname.startsWith('/api/messenger/'));
+        return url.origin === origin || widget ? route.continue() : route.abort();
+      });
       await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
       const essential = page.locator('[data-privacy-essential]');
       if (await essential.isVisible()) await essential.click();

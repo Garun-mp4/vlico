@@ -32,6 +32,11 @@ async page => {
       const chat = page.locator('.chat-window:visible');
       await chat.waitFor({state: 'visible'});
       check(await chat.locator('.message-input').isEditable(), 'Chat input unavailable');
+      // On mobile Eva moves the panel to a second shadow root with its own stylesheet.
+      await page.waitForFunction(panel => {
+        const sheet = panel.getRootNode().querySelector('link[data-eva-widget-styles]');
+        return (!sheet || sheet.sheet) && ['fixed', 'absolute'].includes(getComputedStyle(panel).position);
+      }, await chat.elementHandle(), {timeout: 10000});
       const chatBounds = await chat.boundingBox();
       check(chatBounds.y >= 0 && chatBounds.y + chatBounds.height <= height,
         `Chat outside viewport: ${width}x${height}`);

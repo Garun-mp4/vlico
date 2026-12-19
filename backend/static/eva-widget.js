@@ -12,8 +12,9 @@
   const avatarUrl = invitationTemplate?.content.querySelector('[data-chat-avatar]')?.src;
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const vendorScript = document.querySelector('[data-vlico-eva-vendor]');
-  const widgetId = vendorScript && new URL(vendorScript.src).searchParams.get('widgetId');
-  const delivery = widgetId && bindDelivery(widgetId);
+  const vendorUrl = vendorScript && new URL(vendorScript.src);
+  const widgetId = vendorUrl?.searchParams.get('widgetId');
+  const delivery = widgetId && bindDelivery(widgetId, vendorUrl.origin);
   let openingBounds;
   let closing = false;
   let openReported = false;
@@ -128,7 +129,9 @@
       }
     }
     #chat-widget .chat-bar .badge { position: absolute; top: -3px; right: -3px; border-color: #075f40; }
-    #chat-widget.chat-widget--chat-open .chat-bar { visibility: hidden; }
+    #chat-widget.chat-widget--chat-open .chat-bar,
+    #chat-widget .chat-bar[data-vlico-unavailable] { visibility: hidden !important; }
+    .widget-configuration-status a { color: var(--vlico-chat-focus); }
     #chat-widget:not(.chat-widget--chat-open) .chat-window.popup { visibility: hidden; }
     .chat-window.popup {
       --widget-font: var(--vlico-chat-mono);
@@ -253,6 +256,7 @@
       overflow-wrap: anywhere;
     }
     .vlico-chat-delivery[hidden] { display: none; }
+    .chat-compose:has(.vlico-chat-delivery[data-error]) .chat-send-error { display: none; }
     .vlico-chat-delivery[data-error] [role="status"] { color: #8b302b; }
     .vlico-chat-delivery :is(button, a) {
       display: inline-flex;
@@ -290,8 +294,7 @@
     }
   `;
 
-  function bindDelivery(channelId) {
-    const hook = `/api/dashboard/channels/hook/${channelId}`;
+  function bindDelivery(channelId, vendorOrigin) {
     const roots = new Set();
     const uncertain = new Map();
     const copy = {
@@ -303,7 +306,6 @@
       throttled: 'Слишком много попыток. Подождите немного и повторите отправку.',
       unavailable: 'Чат временно недоступен. Можно оставить заявку через форму.',
       unknown: 'Не удалось подтвердить доставку. Проверьте переписку перед повтором.',
-      checking: 'Проверяем, появилось ли сообщение в переписке…',
       unconfirmed: 'Доставка пока не подтверждена. Если нужен ответ, оставьте заявку через форму.',
     };
     let current;
@@ -312,7 +314,8 @@
 
     function history(account) {
       try {
-        const messages = JSON.parse(localStorage.getItem(`${account}-${channelId}-chat-widget-messages`));
+        const stored = JSON.parse(localStorage.getItem(`${account}-${channelId}-chat-widget-messages`));
+        const messages = Array.isArray(stored) ? stored : stored?.messages;
         return Array.isArray(messages) ? messages.filter(message => message?.id) : [];
       } catch {
         return [];
@@ -335,9 +338,10 @@
       }));
     }
 
-    function reconcile(entry, messages = entry ? history(entry.account) : []) {
+    function reconcile(entry) {
       if (!entry) return false;
-      // Eva stores the same messages that it renders after polling and reconnect.
+      // Eva updates this snapshot after a send, a stream event or a reconnect.
+      const messages = history(entry.account);
       const received = entry.text && !entry.hasFiles && messages.find(message =>
         message.isUser && !entry.previousIds.has(message.id) && message.text === entry.text
         && Date.parse(message.createdAt) >= entry.startedAt - 1000 && !message.attachments?.length);
@@ -389,7 +393,7 @@
         footer.before(notice);
       }
       const [status, check, formLink] = notice.children;
-      const needsCheck = ['unknown', 'checking', 'unconfirmed'].includes(phase);
+      const needsCheck = ['unknown', 'unconfirmed'].includes(phase);
       const canRestore = needsCheck || ['failed', 'throttled', 'unavailable'].includes(phase);
       const input = footer.querySelector('.message-input');
       if (canRestore && current.text && input && !input.disabled && !input.value
@@ -402,38 +406,13 @@
       notice.hidden = !phase;
       notice.toggleAttribute('data-error', needsCheck || ['failed', 'throttled', 'unavailable'].includes(phase));
       check.hidden = !needsCheck;
-      check.disabled = phase === 'checking';
       formLink.hidden = !needsCheck && !['unavailable', 'delayed'].includes(phase);
       if (status.textContent !== (copy[phase] || '')) status.textContent = copy[phase] || '';
     }
 
-    async function checkDelivery(entry) {
-      if (!entry || uncertain.get(entry.signature) !== entry || entry.phase === 'checking') return;
-      if (reconcile(entry)) {
-        update(entry, entry.phase);
-        return;
-      }
-      update(entry, 'checking');
-      try {
-        const conversationId = localStorage.getItem(`${entry.account}-${channelId}-conversation-id`);
-        if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(conversationId || '')) {
-          const response = await fetch(`/api/dashboard/messages?conversationId=${encodeURIComponent(conversationId)}`, {
-            cache: 'no-store', signal: AbortSignal.timeout(6000),
-          });
-          if (response.ok) {
-            const data = await response.json();
-            if (data.code === 200 && Array.isArray(data.items)) {
-              const messages = data.items
-                .filter(message => message?.id && message.conversationId === conversationId && ['user', 'assistant'].includes(message.senderType))
-                .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
-                .map(message => ({ ...message, id: String(message.id), isUser: message.senderType === 'user' }));
-              reconcile(entry, messages);
-            }
-          }
-        }
-      } catch { /* The read can fail during the same outage. Keep the send unconfirmed. */ }
-      if (uncertain.get(entry.signature) === entry && !reconcile(entry)) update(entry, 'unconfirmed');
-      else update(entry, entry.phase);
+    function checkDelivery(entry) {
+      if (!entry || uncertain.get(entry.signature) !== entry) return;
+      update(entry, reconcile(entry) ? entry.phase : 'unconfirmed');
     }
 
     function guard(root) {
@@ -486,7 +465,7 @@
         update(entry, 'unknown');
         refresh();
       }
-      // Eva currently clears the composer for HTTP 200 even if the JSON reports an error.
+      // Keep the draft if a widget version clears it on a JSON-level rejection.
       if (xhr.status >= 200 && xhr.status < 300 && code >= 400 && entry.text) {
         window.setTimeout(() => {
           const input = entry.form.querySelector('.message-input');
@@ -506,7 +485,8 @@
       hookRequests.delete(this);
       if (method.toUpperCase() === 'POST') {
         const target = new URL(url, location.href);
-        if (target.origin === location.origin && target.pathname === hook) hookRequests.add(this);
+        if (target.origin === vendorOrigin && target.pathname === '/api/messenger/send-message'
+          && target.searchParams.get('widgetChannelId') === channelId) hookRequests.add(this);
       }
       return xhrOpen.call(this, method, url, ...options);
     };
@@ -525,8 +505,7 @@
       const previous = uncertain.get(signature);
       if (previous) {
         current = previous;
-        if (!reconcile(previous)) void checkDelivery(previous);
-        else update(previous, previous.phase);
+        checkDelivery(previous);
         throw new DOMException('Delivery is unconfirmed', 'AbortError');
       }
       const messages = history(message.accountId);
@@ -537,7 +516,7 @@
       const input = intent.form.querySelector('.message-input');
       if (input) entry.draftInputs.add(input);
       sending = current = entry;
-      // Bound the vendor's wait even if the reverse proxy connection stalls.
+      // Bound the vendor's wait if the connection stalls.
       this.timeout = this.timeout ? Math.min(this.timeout, 18000) : 18000;
       this.addEventListener('loadend', () => finish(this, entry), { once: true });
       try {
@@ -621,6 +600,13 @@
 
   function prepareChatCopy(root) {
     delivery?.render(root);
+    const error = root.querySelector('.widget-configuration-status[role="alert"]');
+    if (error && fallback && !error.querySelector('a')) {
+      const link = document.createElement('a');
+      link.href = fallback.href;
+      link.textContent = 'Оставить заявку';
+      error.append(' ', link);
+    }
     const panel = root.querySelector('.chat-window');
     panel?.setAttribute('role', 'dialog');
     panel?.setAttribute('aria-label', 'Артем · ИИ-консультант VLICO');
@@ -793,6 +779,9 @@
       widget = root.querySelector('#chat-widget');
       launcher = widget?.querySelector('.chat-bar');
       if (fallback) {
+        // The vendor renders the launcher even when it cannot load its configuration.
+        launcher?.toggleAttribute('data-vlico-unavailable',
+          Boolean(root.querySelector('.widget-configuration-status[role="alert"]')));
         const nativeReady = launcher && getComputedStyle(launcher).visibility === 'visible'
           && launcher.getClientRects().length > 0;
         const transferFocus = nativeReady && document.activeElement === fallback;
@@ -820,7 +809,7 @@
       }
       else {
         openReported = false;
-        launcher.focus({ preventScroll: true });
+        (fallback && !fallback.hidden ? fallback : launcher).focus({ preventScroll: true });
       }
     }
     new MutationObserver(updateLauncher).observe(root, {

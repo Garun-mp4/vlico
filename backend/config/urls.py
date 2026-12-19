@@ -1,5 +1,4 @@
-from django.urls import path, re_path
-from core import eva_widget_relay
+from django.urls import path
 from core import views, cabinet, project_views, category_views
 from core import lead_views, lead_cabinet
 from core import article_cabinet, blog, public_site
@@ -7,7 +6,6 @@ from core import offer_cabinet
 from core import partner_cabinet
 urlpatterns = [
     path("cabinet/partners/", partner_cabinet.index, name="cabinet_partners"),
-    re_path(r"^(?P<path>widget/(?:chat-widget\.js|style\.css|message\.mp3)|socket\.io/|api/dashboard/(?:channels/(?:config|hook)/[0-9a-f-]+|messages|widget-message-actions))$", eva_widget_relay.relay, name="eva_widget_relay"),
     path("cabinet/leads/<uuid:pk>/eva/retry/", lead_cabinet.retry_eva, name="cabinet_eva_retry"),
     path("", views.home, name="home"),
     path("request/<str:kind>/", lead_views.request_form, name="request_form"),
