@@ -19,6 +19,7 @@ async original => {
       let analyticsLoads = 0;
       let requests = 0;
       let stream;
+      let freshChat = false;
       let failure = 'accepted';
       let channelId;
       let clockOffset = 0;
@@ -35,7 +36,8 @@ async original => {
         socket.onMessage(frame => {
           if (JSON.parse(frame).type !== 'authenticate') return;
           stream = socket;
-          socket.send(JSON.stringify({type: 'ready', reset: true, conversationId, items: entries}));
+          socket.send(JSON.stringify({type: 'ready', reset: true,
+            conversationId: freshChat ? '' : conversationId, items: freshChat ? [] : entries}));
         });
       });
       await page.route('**/*', async route => {
@@ -49,9 +51,17 @@ async original => {
           ` });
         }
         const path = url.pathname;
+        if (url.origin === vendor && path === '/api/messenger/widget/message-actions') {
+          if (failure === 'read-denied') return route.fulfill({ status: 403, json: { code: 403 } });
+          return route.fulfill({ json: {code: 200} });
+        }
         if (url.origin === vendor && path === '/api/messenger/send-message' && request.method() === 'POST') {
           requests++;
           strictEqual(url.searchParams.get('widgetChannelId'), channelId, 'channel');
+          if (failure === 'forbidden') {
+            strictEqual(url.searchParams.has('conversationId'), !freshChat, 'saved conversation only before restart');
+            return route.fulfill({ status: mobile ? 200 : 403, json: { code: 403 } });
+          }
           await new Promise(resolve => setTimeout(resolve, failure === 'unsafe' ? 12000 : 400));
           if (failure === 'rejected') return route.fulfill({ status: mobile ? 200 : 422, json: { code: 422 } });
           if (failure === 'offline') return route.abort('internetdisconnected');
@@ -168,6 +178,35 @@ async original => {
         await goals([opened, first, opened]);
         strictEqual(await page.evaluate(() => window.testMetrika.filter(call => call[1] === 'destruct').length), 1, 'revocation stops the counter');
       }
+      // Reopen a saved chat. Desktop fails on a read receipt, mobile on a manual send.
+      entries.push(makeMessage('Последний ответ', 'assistant'));
+      failure = mobile ? 'forbidden' : 'read-denied';
+      await page.reload({waitUntil: 'domcontentloaded'});
+      await launcher.click();
+      await input.waitFor({state: 'visible'});
+      const restart = notice.getByRole('button', {name: 'Начать новый чат'});
+      if (mobile) {
+        await input.fill('Неотправленный вопрос');
+        await send.click();
+      }
+      await restart.waitFor({state: 'visible'});
+      strictEqual(await chat.locator('.message').count() > 0, true, 'history retained until visitor opts in');
+      const draft = 'Исправленный вопрос';
+      await input.fill(draft);
+      const beforeReset = requests;
+      freshChat = true;
+      await restart.dblclick();
+      // The old panel must not be left in the launcher behind the mobile chat.
+      await page.getByText('Последний ответ', {exact: true}).first().waitFor({state: 'detached'});
+      await state('Новый чат открыт. Отправьте сообщение, когда будете готовы.');
+      await chat.locator('.message').first().waitFor({state: 'detached'});
+      strictEqual(await input.inputValue(), draft, 'latest draft survives restart');
+      strictEqual(requests, beforeReset, 'restart must not replay a rejected message');
+      failure = 'forbidden';
+      await send.click();
+      await state('Чат временно недоступен. Можно оставить заявку через форму.');
+      strictEqual(await restart.isVisible(), false, 'no reset loop for a new conversation');
+      strictEqual(requests, beforeReset + 1, 'one manual send');
       launches.push({ mobile, requests, analyticsLoads });
     } finally {
       await Promise.all(context.pages().map(page => page.unrouteAll({behavior: 'wait'})));

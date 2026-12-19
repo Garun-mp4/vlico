@@ -273,6 +273,7 @@
     }
     .vlico-chat-delivery :is(button, a)[hidden] { display: none; }
     .vlico-chat-delivery a { margin-inline-start: 10px; }
+    .vlico-chat-delivery .vlico-chat-restart { font-weight: 600; }
     .chat-window .messages:has(.vlico-chat-empty) > div { padding-top: 0 !important; min-height: 180px; }
     .chat-window .messages .icon:has(~ .vlico-chat-empty) { display: none; }
     .vlico-chat-empty { color: var(--vlico-chat-ink); padding: 0 6px; }
@@ -303,6 +304,9 @@
       delayed: 'Сообщение принято. Ответ пока не пришёл.',
       received: 'Сообщение принято.',
       failed: 'Не удалось отправить сообщение. Попробуйте ещё раз.',
+      expired: 'Нет доступа к этому диалогу. В новом чате прежняя переписка исчезнет из виджета. Текст в поле сохранится.',
+      restarting: 'Открываем новый чат…',
+      restarted: 'Новый чат открыт. Отправьте сообщение, когда будете готовы.',
       throttled: 'Слишком много попыток. Подождите немного и повторите отправку.',
       unavailable: 'Чат временно недоступен. Можно оставить заявку через форму.',
       unknown: 'Не удалось подтвердить доставку. Проверьте переписку перед повтором.',
@@ -339,7 +343,7 @@
     }
 
     function reconcile(entry) {
-      if (!entry) return false;
+      if (!entry?.account) return false;
       // Eva updates this snapshot after a send, a stream event or a reconnect.
       const messages = history(entry.account);
       const received = entry.text && !entry.hasFiles && messages.find(message =>
@@ -386,15 +390,21 @@
         check.type = 'button';
         check.textContent = 'Проверить доставку';
         check.addEventListener('click', () => checkDelivery(current));
+        const restart = document.createElement('button');
+        restart.type = 'button';
+        restart.className = 'vlico-chat-restart';
+        restart.textContent = 'Начать новый чат';
+        restart.addEventListener('click', () => restartChat(root));
         const formLink = document.createElement('a');
         formLink.href = fallback.href;
         formLink.textContent = 'Оставить заявку';
-        notice.append(status, check, formLink);
+        notice.append(status, check, restart, formLink);
         footer.before(notice);
       }
-      const [status, check, formLink] = notice.children;
+      const [status, check, restart, formLink] = notice.children;
       const needsCheck = ['unknown', 'unconfirmed'].includes(phase);
-      const canRestore = needsCheck || ['failed', 'throttled', 'unavailable'].includes(phase);
+      const error = needsCheck || ['failed', 'throttled', 'unavailable', 'expired'].includes(phase);
+      const canRestore = error || phase === 'restarted';
       const input = footer.querySelector('.message-input');
       if (canRestore && current.text && input && !input.disabled && !input.value
         && input.getClientRects().length && getComputedStyle(input).visibility === 'visible'
@@ -404,10 +414,33 @@
         input.dispatchEvent(new Event('input', { bubbles: true }));
       }
       notice.hidden = !phase;
-      notice.toggleAttribute('data-error', needsCheck || ['failed', 'throttled', 'unavailable'].includes(phase));
+      notice.toggleAttribute('data-error', error);
       check.hidden = !needsCheck;
-      formLink.hidden = !needsCheck && !['unavailable', 'delayed'].includes(phase);
+      restart.hidden = phase !== 'expired' || typeof window.EvaChatWidget?.resetConversation !== 'function';
+      formLink.hidden = !needsCheck && !['expired', 'unavailable', 'delayed'].includes(phase);
       if (status.textContent !== (copy[phase] || '')) status.textContent = copy[phase] || '';
+    }
+
+    async function restartChat(root) {
+      if (current?.phase !== 'expired' || sending) return;
+      const input = root.querySelector('.chat-compose .message-input');
+      const previousPanel = input?.closest('.chat-window');
+      // Only a visitor can start over. Keep the latest draft in memory and never replay a POST.
+      const entry = { text: input?.value ?? current.text, draftInputs: new WeakSet() };
+      current = entry;
+      update(entry, 'restarting');
+      try {
+        await window.EvaChatWidget.resetConversation();
+        // On mobile Eva can return the obsolete panel to the launcher when it
+        // mounts the replacement in the full-screen host.
+        if (previousPanel?.isConnected && previousPanel.getRootNode() !== root
+          && root.querySelector('.chat-window')) previousPanel.remove();
+        uncertain.clear();
+        update(entry, 'restarted');
+        root.querySelector('.chat-compose .message-input')?.focus({preventScroll: true});
+      } catch {
+        update(entry, 'unavailable');
+      }
     }
 
     function checkDelivery(entry) {
@@ -422,7 +455,7 @@
         const send = form?.querySelector('.send-btn');
         if (!send || send.disabled || event.type === 'click' && !event.target.closest('.send-btn')) return;
         const text = form.querySelector('.message-input')?.value.trim() || '';
-        if (sending) {
+        if (sending || current?.phase === 'restarting') {
           event.preventDefault();
           event.stopImmediatePropagation();
           return;
@@ -444,13 +477,19 @@
       if (current) update(current, current.phase);
     }
 
+    function responseCode(xhr) {
+      try { return Number(JSON.parse(xhr.responseText)?.code); }
+      catch { return 0; } // A successful widget response can be plain text.
+    }
+
     function finish(xhr, entry) {
       sending = null;
-      let code;
-      try { code = Number(JSON.parse(xhr.responseText)?.code); } catch { /* A successful widget response can be plain text. */ }
-      const rejected = [400, 403, 404, 405, 413, 415, 422, 429];
+      const code = responseCode(xhr);
+      const rejected = [400, 404, 405, 413, 415, 422, 429];
       if (code === 402 || xhr.status === 402) {
         update(entry, 'unavailable');
+      } else if (code === 403 || xhr.status === 403) {
+        update(entry, entry.existingChat ? 'expired' : 'unavailable');
       } else if (rejected.includes(xhr.status) || rejected.includes(code)) {
         update(entry, xhr.status === 429 || code === 429 ? 'throttled' : 'failed');
       } else if (xhr.status >= 200 && xhr.status < 300 && !(code >= 400)) {
@@ -480,18 +519,38 @@
     let intent;
     const xhrOpen = XMLHttpRequest.prototype.open;
     const xhrSend = XMLHttpRequest.prototype.send;
-    const hookRequests = new WeakSet();
+    const hookRequests = new WeakMap();
     XMLHttpRequest.prototype.open = function (method, url, ...options) {
       hookRequests.delete(this);
       if (method.toUpperCase() === 'POST') {
         const target = new URL(url, location.href);
         if (target.origin === vendorOrigin && target.pathname === '/api/messenger/send-message'
-          && target.searchParams.get('widgetChannelId') === channelId) hookRequests.add(this);
+          && target.searchParams.get('widgetChannelId') === channelId) {
+          hookRequests.set(this, { existingChat: Boolean(target.searchParams.get('conversationId')) });
+        }
+        if (target.origin === vendorOrigin && target.pathname === '/api/messenger/widget/message-actions') {
+          hookRequests.set(this, { action: true });
+        }
       }
       return xhrOpen.call(this, method, url, ...options);
     };
     XMLHttpRequest.prototype.send = function (body) {
-      if (!hookRequests.has(this) || !intent) return xhrSend.call(this, body);
+      const hook = hookRequests.get(this);
+      if (hook?.action) {
+        // Eva marks messages as read on opening a saved chat, before the next send.
+        let action;
+        try { action = JSON.parse(body); } catch { /* Ignore unrelated actions. */ }
+        if (action?.channelId === channelId && action.conversationId && action.action === 'read') {
+          this.addEventListener('loadend', () => {
+            if (current) return;
+            if (this.status === 403 || responseCode(this) === 403) {
+              current = { text: '', draftInputs: new WeakSet() };
+              update(current, 'expired');
+            }
+          }, { once: true });
+        }
+      }
+      if (!hook || hook.action || !intent) return xhrSend.call(this, body);
       let message;
       const hasFiles = body instanceof FormData;
       try { message = hasFiles ? JSON.parse(body.get('message')) : JSON.parse(body)?.message; }
@@ -509,7 +568,8 @@
         throw new DOMException('Delivery is unconfirmed', 'AbortError');
       }
       const messages = history(message.accountId);
-      const entry = { ...intent, signature, account: message.accountId, hasFiles, startedAt: Date.now(),
+      const entry = { ...intent, signature, account: message.accountId, existingChat: hook.existingChat,
+        hasFiles, startedAt: Date.now(),
         firstMessage: !messages.some(item => item.isUser),
         draftInputs: new WeakSet(),
         previousIds: new Set(messages.map(item => item.id)) };
